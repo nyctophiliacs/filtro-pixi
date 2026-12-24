@@ -26,7 +26,9 @@ jobs:
               "net"
               "net/http"
               "os"
+              "sort"
               "strings"
+              "sync"
               "sync/atomic"
               "syscall"
               "time"
@@ -111,6 +113,9 @@ jobs:
 
           func tunel(w http.ResponseWriter, r *http.Request) {
               destino, err := conectar(r.Context(), "tcp", r.Host)
+              if errors.Is(err, errBloqueado) {
+                  anotar(r, 0, 1)
+              }
               if err != nil {
                   http.Error(w, "bloqueado ou fora do ar", http.StatusBadGateway)
                   return
@@ -128,6 +133,53 @@ jobs:
               }()
               io.Copy(cliente, destino)
           }
+
+          type aparelho struct {
+              Tipo          string
+              Pedidos, Bloq int
+              Visto         time.Time
+          }
+
+          var mu sync.Mutex
+          var aparelhos = map[string]*aparelho{}
+
+          func tipoDe(ua string) string {
+              for _, p := range [][2]string{{"iPhone", "iPhone"}, {"iPad", "iPad"}, {"Android", "Android"},
+                  {"Windows", "PC Windows"}, {"Macintosh", "Mac"}, {"Linux", "Linux"}} {
+                  if strings.Contains(ua, p[0]) {
+                      return p[1]
+                  }
+              }
+              return ""
+          }
+
+          func anotar(r *http.Request, pedidos, bloq int) {
+              ip, _, _ := net.SplitHostPort(r.RemoteAddr)
+              mu.Lock()
+              defer mu.Unlock()
+              a := aparelhos[ip]
+              if a == nil {
+                  a = &aparelho{Tipo: "Aparelho"}
+                  aparelhos[ip] = a
+              }
+              if t := tipoDe(r.UserAgent()); t != "" {
+                  a.Tipo = t
+              }
+              a.Pedidos += pedidos
+              a.Bloq += bloq
+              a.Visto = time.Now()
+          }
+
+          const estilo = `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+          <meta http-equiv="refresh" content="15"><title>Filtro do Pixi</title><style>
+          body{font-family:system-ui,sans-serif;background:#0f1220;color:#eef;max-width:520px;margin:auto;padding:16px}
+          .c{background:#1b2036;border-radius:16px;padding:16px;margin:12px 0}
+          .n{display:flex;gap:10px}.n div{flex:1;text-align:center;margin:0}
+          b{font-size:24px}small{color:#99a}
+          a,button{display:block;width:100%;box-sizing:border-box;text-align:center;background:#5b6cff;color:#fff;border:0;border-radius:12px;padding:14px;margin:8px 0;font-size:17px;text-decoration:none}
+          input{width:100%;box-sizing:border-box;padding:12px;border-radius:10px;border:0;font-size:15px}
+          td{padding:8px 4px;border-top:1px solid #333a55}table{width:100%;border-collapse:collapse}
+          </style><h1>🛡️ Filtro do Pixi</h1>`
 
           func painel(w http.ResponseWriter, r *http.Request) {
               if r.URL.Path == "/proxy.pac" {
@@ -154,16 +206,41 @@ jobs:
               if b, err := os.ReadFile("/sys/class/power_supply/battery/temp"); err == nil {
                   var t int
                   fmt.Sscan(strings.TrimSpace(string(b)), &t)
-                  temp = fmt.Sprintf("%.1f C", float64(t)/10)
+                  temp = fmt.Sprintf("%.1f°", float64(t)/10)
               }
               w.Header().Set("Content-Type", "text/html; charset=utf-8")
-              fmt.Fprintf(w, `<meta name="viewport" content="width=device-width">
-          <body style="font-family:sans-serif"><h1>Filtro do Pixi</h1>
-          <p>Pedidos: %d</p><p>Bloqueados: %d</p><p>Bateria: %s</p>
-          <h2>Ativar neste aparelho</h2>
-          <p><b>Windows:</b> <a href="/ativar.bat">Ativar</a> | <a href="/desativar.bat">Desativar</a> (abra o arquivo baixado)</p>
-          <p><b>Android e iPhone:</b> Wi-Fi, sua rede, Proxy, Automatico. Cole o endereco:</p>
-          <input readonly onclick="this.select()" style="width:100%;font-size:18px" value="http://%s/proxy.pac">`, total.Load(), bloqueados.Load(), temp, html.EscapeString(r.Host))
+              io.WriteString(w, estilo)
+              fmt.Fprintf(w, `<div class="n"><div class="c"><b>%d</b><br><small>pedidos</small></div>
+          <div class="c"><b>%d</b><br><small>bloqueados</small></div><div class="c"><b>%s</b><br><small>bateria</small></div></div>
+          <div class="c"><h3>Ativar neste aparelho</h3>`, total.Load(), bloqueados.Load(), temp)
+              if tipoDe(r.UserAgent()) == "PC Windows" {
+                  io.WriteString(w, `<a href="/ativar.bat">✅ Ativar</a><a href="/desativar.bat">Desativar</a><small>Depois abra o arquivo baixado.</small>`)
+              } else {
+                  fmt.Fprintf(w, `<input id="e" readonly value="http://%s/proxy.pac">
+          <button onclick="e.select();document.execCommand('copy');this.textContent='Copiado!'">📋 Copiar endereço</button>
+          <small>Wi-Fi → sua rede → Proxy → Automático → colar.</small>`, html.EscapeString(r.Host))
+              }
+              io.WriteString(w, `</div><div class="c"><h3>Aparelhos usando o filtro</h3><table>`)
+              mu.Lock()
+              defer mu.Unlock()
+              ips := make([]string, 0, len(aparelhos))
+              for ip := range aparelhos {
+                  ips = append(ips, ip)
+              }
+              sort.Strings(ips)
+              for _, ip := range ips {
+                  a := aparelhos[ip]
+                  luz := "⚪"
+                  if time.Since(a.Visto) < 2*time.Minute {
+                      luz = "🟢"
+                  }
+                  fmt.Fprintf(w, `<tr><td>%s %s<br><small>%s</small></td><td align="right">%d pedidos<br><small>%d bloqueados</small></td></tr>`,
+                      luz, a.Tipo, html.EscapeString(ip), a.Pedidos, a.Bloq)
+              }
+              if len(ips) == 0 {
+                  io.WriteString(w, `<tr><td>Nenhum ainda</td></tr>`)
+              }
+              io.WriteString(w, `</table></div>`)
           }
 
           func atender(w http.ResponseWriter, r *http.Request) {
@@ -178,6 +255,7 @@ jobs:
                   return
               }
               total.Add(1)
+              anotar(r, 1, 0)
               if r.Method == http.MethodConnect {
                   tunel(w, r)
                   return
@@ -186,6 +264,9 @@ jobs:
               pedido.RequestURI = ""
               pedido.Header.Del("Proxy-Connection")
               resp, err := transporte.RoundTrip(pedido)
+              if errors.Is(err, errBloqueado) {
+                  anotar(r, 0, 1)
+              }
               if err != nil {
                   http.Error(w, "bloqueado ou fora do ar", http.StatusBadGateway)
                   return
