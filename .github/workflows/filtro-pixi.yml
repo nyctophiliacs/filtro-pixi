@@ -20,6 +20,7 @@ jobs:
               "context"
               "errors"
               "fmt"
+              "html"
               "io"
               "log"
               "net"
@@ -54,7 +55,51 @@ jobs:
               },
           }
 
+          // lista propria: bloqueia o dominio e os subdominios
+          var lista = strings.Fields(`
+              advertising-api-eu.amazon.com fls-na.amazon.com media.net taboola.com bat.bing.com
+              ads.microsoft.com c.bing.com rubiconproject.com indexexchange.com ads.yahoo.com
+              udc.yahoo.com udcm.yahoo.com advertising.yahoo.com partnerads.ysm.yahoo.com log.fc.yahoo.com
+              gemini.yahoo.com adtech.yahooinc.com metrika.yandex.ru appmetrica.yandex.ru advertising.yandex.ru
+              ironsource.mobi pangleglobal.com click.googleanalytics.com googletagmanager.com tagmanager.google.com
+              api-js.mixpanel.com quantcast.com scorecardresearch.com cloudflareinsights.com app.posthog.com
+              eu.posthog.com us.i.posthog.com rudderstack.com snowplowanalytics.com fingerprintjs.com
+              tags.crwdcntrl.net appsflyer.com adjust.com bnc.lt notify.bugsnag.com
+              sessions.bugsnag.com api.bugsnag.com app.bugsnag.com browser.sentry-cdn.com app.getsentry.com
+              o0.ingest.sentry.io lr-ingest.com juicyads.com connect.facebook.net tr.facebook.com
+              snap.licdn.com analytics.twitter.com analytics.x.com ads.x.com ads-api.tiktok.com
+              ads-sg.tiktok.com business-api.tiktok.com ads.tiktok.com ads.pinterest.com ct.pinterest.com
+              analytics.pinterest.com widgets.pinterest.com pixel.quora.com qevents.quora.com ads.vk.com
+              ad.mail.ru advertising.apple.com xp.apple.com ads.huawei.com ngfts.lge.com
+              smartclip.com mads-eu.amazon.com firebase-settings.crashlytics.com cdn.cookielaw.org geolocation.onetrust.com
+              privacyportal.onetrust.com cookiebot.com consent.trustarc.com sdk.privacy-center.org cdn.privacy-mgmt.com
+              app.usercentrics.eu cmp.inmobi.com cmp.osano.com fundingchoicesmessages.google.com anrdoezrs.net
+              dpbolvw.net tkqlhce.com shareasale.com click.linksynergy.com track.linksynergy.com
+              d.impactradius-event.com awin1.com zenaps.com prf.hn t.pepperjamnetwork.com
+              skimresources.com go.redirectingat.com viglink.com cdn.optimizely.com logx.optimizely.com
+              api.optimizely.com cdn.dynamicyield.com clientstream.launchdarkly.com cdn.onesignal.com api.onesignal.com
+              static.klaviyo.com customer.io g.jwpsrv.com fwmrm.net connatix.com
+          `)
+
+          func naLista(addr string) bool {
+              host, _, err := net.SplitHostPort(addr)
+              if err != nil {
+                  host = addr
+              }
+              host = strings.TrimSuffix(strings.ToLower(host), ".")
+              for _, d := range lista {
+                  if host == d || strings.HasSuffix(host, "."+d) {
+                      return true
+                  }
+              }
+              return false
+          }
+
           func conectar(ctx context.Context, _, addr string) (net.Conn, error) {
+              if naLista(addr) {
+                  bloqueados.Add(1)
+                  return nil, errBloqueado
+              }
               c, err := dialer.DialContext(ctx, "tcp4", addr)
               if errors.Is(err, errBloqueado) {
                   bloqueados.Add(1)
@@ -94,6 +139,17 @@ jobs:
           }`, r.Host)
                   return
               }
+              if r.URL.Path == "/ativar.bat" || r.URL.Path == "/desativar.bat" {
+                  chave := `"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings" /v AutoConfigURL`
+                  cmd := "reg delete " + chave + " /f"
+                  if r.URL.Path == "/ativar.bat" {
+                      cmd = "reg add " + chave + " /t REG_SZ /d \"http://" + r.Host + "/proxy.pac\" /f"
+                  }
+                  w.Header().Set("Content-Type", "application/octet-stream")
+                  w.Header().Set("Content-Disposition", "attachment; filename="+r.URL.Path[1:])
+                  io.WriteString(w, "@echo off\r\n"+cmd+"\r\necho Pronto. Feche e abra o navegador.\r\npause\r\n")
+                  return
+              }
               temp := "?"
               if b, err := os.ReadFile("/sys/class/power_supply/battery/temp"); err == nil {
                   var t int
@@ -101,9 +157,13 @@ jobs:
                   temp = fmt.Sprintf("%.1f C", float64(t)/10)
               }
               w.Header().Set("Content-Type", "text/html; charset=utf-8")
-              fmt.Fprintf(w, `<meta name="viewport" content="width=device-width"><meta http-equiv="refresh" content="10">
+              fmt.Fprintf(w, `<meta name="viewport" content="width=device-width">
           <body style="font-family:sans-serif"><h1>Filtro do Pixi</h1>
-          <p>Pedidos: %d</p><p>Bloqueados: %d</p><p>Bateria: %s</p>`, total.Load(), bloqueados.Load(), temp)
+          <p>Pedidos: %d</p><p>Bloqueados: %d</p><p>Bateria: %s</p>
+          <h2>Ativar neste aparelho</h2>
+          <p><b>Windows:</b> <a href="/ativar.bat">Ativar</a> | <a href="/desativar.bat">Desativar</a> (abra o arquivo baixado)</p>
+          <p><b>Android e iPhone:</b> Wi-Fi, sua rede, Proxy, Automatico. Cole o endereco:</p>
+          <input readonly onclick="this.select()" style="width:100%;font-size:18px" value="http://%s/proxy.pac">`, total.Load(), bloqueados.Load(), temp, html.EscapeString(r.Host))
           }
 
           func atender(w http.ResponseWriter, r *http.Request) {
